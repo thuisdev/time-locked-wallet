@@ -1,71 +1,103 @@
-# TimeLockWallet
+# Time-Locked Wallet – Reentrancy-Safe ETH Vesting
 
-A time-locked ETH wallet. Anyone can lock ETH for a beneficiary until a future unlock time. The beneficiary claims
-after unlock (to themselves or to a chosen recipient), a depositor can reclaim an unclaimed lock after a grace period,
-and a 0.5% protocol fee is accrued on claims and withdrawn separately by the owner.
+A time-locked ETH wallet. Anyone can lock ETH for a beneficiary until a future unlock time. The
+beneficiary claims after unlock (to themselves or to a chosen recipient), a depositor can reclaim an
+unclaimed lock after a grace period, and a 0.5% protocol fee is accrued on claims and withdrawn
+separately by the owner.
+
+**Highlights**
+
+- Every ETH-moving path is protected twice: checks-effects-interactions **and** `nonReentrant`
+- 4 reentrancy attack tests with a dedicated attacker contract (single claim, batch claim, reclaim, fee withdrawal)
+- Batch claim of up to 32 locks with a single ETH transfer
+- Storage packing: the `Lock` struct uses 3 slots instead of 5
+- Internal fee accounting instead of `address(this).balance`, so force-sent ETH can't break it
+- 12 Foundry tests, 4 of them fuzz tests (256 runs each)
+
+**Stack:** Solidity · Foundry · OpenZeppelin (`Ownable2Step`, `ReentrancyGuard`, `Pausable`, `SafeCast`)
+
+> Built as part of Metana's Full Stack Web3 Bootcamp.
 
 ```bash
 forge build
-forge test          # 12 tests, 4 of them fuzz tests (256 runs each)
-forge test -vvvv --mt reentrancy   # see the blocked re-entry in the traces
+forge test                          # 12 tests, 4 fuzz tests
+forge test -vvvv --mt reentrancy    # see the blocked re-entry in the traces
 ```
+
+---
+
+## How it works
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: createLock (depositor sends ETH)
+    Open --> Claimed: claimLock / claimTo / claimBatch<br/>beneficiary, after unlockTime<br/>0.5% fee accrued
+    Open --> Reclaimed: reclaimLock<br/>depositor, after unlockTime + grace period
+    Claimed --> [*]
+    Reclaimed --> [*]
+```
+
+A lock can only ever be in one of three states. After the grace period both sides may act;
+whoever comes first wins, and the status check guarantees exactly one payout.
 
 | Parameter | Value | Why |
 |---|---|---|
 | `MIN_DELAY` | 1 day | Long enough to be a real lock, short enough to test easily |
 | `GRACE_PERIOD` | 30 days | Gives the beneficiary a fair window before the depositor can take the funds back |
-| `MAX_BATCH` | 32 | Caps a batch claim well below the block gas limit |
-| `FEE_BPS` | 50 (0.5%) | A small protocol fee on claims |
+| `MAX_BATCH` | 32 | Keeps a batch claim far below the block gas limit |
+| `FEE_BPS` | 50 (0.5%) | Small protocol fee, calculated in basis points |
 
 ---
 
-## Design
+## Security Design
 
-**Checks-effects-interactions, plus `nonReentrant`.** Every ETH-moving function validates, updates storage, then makes
-exactly one external call. In the batch claim this matters most: all locks are marked `Claimed` and `accruedFees` is
-updated before the single transfer at the end.
+**Checks-effects-interactions everywhere.** Every ETH-moving function is written in the same three
+blocks: validate, update storage, then make exactly one external call. In the batch claim, all locks
+are marked `Claimed` and `accruedFees` is updated before the single transfer at the end.
 
-**Helpers return `Lock storage`, not a copy.** A `Lock memory` is a copy. Setting its status to `Claimed` would
-change nothing in the mapping, and the same lock could be claimed again. `_getOpenLock` and `_getClaimableLock`
-return a storage pointer.
+**Reentrancy guard as a second layer.** Even if a CEI mistake slipped in, `nonReentrant` blocks the
+re-entry. The tests prove both layers.
 
-**One status, not two flags.** `LockStatus` (`Open`, `Claimed`, `Reclaimed`) can only be one of those values, so a
-lock can never be both claimed and reclaimed. "Still payable" is a single check: `status == Open`.
+**One internal worker, guarded entry points.** `claimLock` and `claimTo` are one-liners that call the
+internal `_claim`. The modifiers sit on the external functions and `_claim` has no external door, so
+pause and reentrancy protection can't be bypassed.
 
-**Checks live in internal functions.** A batch claim has to run the same checks for every ID inside a loop, and a
-modifier only runs once at function entry. The chain is `_claim` / `claimBatch` → `_getClaimableLock` (beneficiary,
-matured) → `_getOpenLock` (exists, open). Each check exists once.
+**Internal accounting.** ETH can be forced into a contract (e.g. via `selfdestruct`) even with a
+reverting `receive()`. `accruedFees` is tracked in its own variable and is the only source of truth
+for the fee withdrawal.
 
-**One internal worker, several guarded entry points.** `claimLock` and `claimTo` call the internal `_claim`. The
-modifiers sit on the external functions, and `_claim` has no external door, so pause and reentrancy protection
-cannot be bypassed.
+**Invalid states are unrepresentable.** A `LockStatus` enum (`Open`, `Claimed`, `Reclaimed`) instead
+of two bools. Two bools would allow "claimed AND reclaimed".
 
-**Storage packing.** The `Lock` struct uses 3 slots: `address` | `address` | `uint128 amount` + `uint64 unlockTime` +
-`LockStatus`. `uint128` is still far more than all ETH that exists. `SafeCast.toUint128` reverts on an oversized
-`msg.value` instead of truncating it.
+**Plain ETH is rejected.** `receive()` reverts, so ETH can only enter through `createLock`.
 
-**Fees in basis points.** 0.5% is `amount * 50 / 10_000`. The multiplication comes first, because `50 / 10_000` alone
-is `0`. Division rounds down, so amounts under 200 wei pay no fee and rounding favours the user.
-
-**Fees are accounted internally.** ETH can be forced into a contract (for example via `selfdestruct`) without hitting
-`receive()`. `accruedFees` is the only source of truth for fee withdrawal, not `address(this).balance`.
-
-**Other choices:**
-- `Ownable2Step` instead of `AccessControl`. There is one admin. A second access system would add a second authority
-  and a larger attack surface. `AccessControl` would fit separate roles, such as a pauser and a treasury multisig.
-- An empty batch reverts with `EmptyBatch`. A 0 ETH transfer would almost certainly be a caller bug.
-- `getBeneficiaryLockIds` returns an empty array for unknown addresses. "No locks yet" is a valid answer.
-- After the grace period both the beneficiary (claim) and the depositor (reclaim) can act. Whoever comes first wins;
-  the status check guarantees only one payout. Exactly `now + MIN_DELAY` is a valid unlock time.
+**Design decisions I made on purpose:**
+- `Ownable2Step` instead of `AccessControl`. There is exactly one admin role; two permission systems would mean two "bosses" and a bigger attack surface. `AccessControl` would make sense with separate roles (e.g. a pauser and a treasury multisig).
+- An empty batch reverts with `EmptyBatch`. Otherwise it would send a 0 ETH transfer, which is almost certainly a frontend bug.
+- `getBeneficiaryLockIds` returns an empty array for unknown addresses instead of reverting. "No locks yet" is a valid answer, not an error.
 
 ---
 
-## Testing
+## Gas & Storage
 
-12 tests, each aimed at one property.
+**Storage packing.** The `Lock` struct uses 3 slots instead of 5:
+`address` | `address` | `uint128 amount` + `uint64 unlockTime` + `LockStatus`. `uint128` is still far
+more than all ETH that exists. `SafeCast.toUint128` makes an oversized `msg.value` revert instead of
+being silently truncated. (With `uint96` it would fit in 2 slots; I kept `uint128` for readability.)
 
-**Reentrancy.** A `ReentrantAttacker` stores an `AttackMode` and re-enters the same function from its `receive()`.
-`receive()` has no parameters, so the attacker records the mode and target IDs before each attack.
+**Fees in basis points.** 0.5% is `amount * 50 / 10_000`. Multiplying first matters: `50 / 10_000`
+alone is `0`. Division rounds down, so amounts under 200 wei pay no fee and rounding always favours
+the user.
+
+---
+
+## Tests
+
+12 Foundry tests that each prove something specific, instead of one test per line.
+
+**Reentrancy.** A `ReentrantAttacker` contract stores an `AttackMode` and re-enters the same function
+from its `receive()`. Because `receive()` has no parameters, the attacker remembers the mode and
+target IDs before each attack.
 
 | Test | Attacker plays | Path |
 |---|---|---|
@@ -74,31 +106,68 @@ is `0`. Division rounds down, so amounts under 200 wei pay no fee and rounding f
 | `test_reclaimLock_reentrancy_reverts` | depositor | reclaim |
 | `test_withdrawFees_reentrancy_reverts` | owner (via `transferOwnership` + `acceptOwnership`) | fee withdrawal |
 
-Each test expects `TransferFailed` and then checks that the lock is still `Open` (or the fees are untouched), so no
-ETH left the contract. The re-entry itself reverts with `ReentrancyGuardReentrantCall` inside the attacker's
-`receive()`. The wallet's low-level call only sees `success = false` and turns that into `TransferFailed`. A `-vvvv`
-trace shows the chain:
+Each test expects `TransferFailed` and then checks that the lock is still `Open` (or the fees
+untouched), proving no ETH left the contract.
+
+**Rules.**
+- `test_pause_blocksAllValuePaths`: one paused state blocks create, claim, batch claim, reclaim and fee withdrawal.
+- `test_claimBatch_overCap_reverts`: 33 IDs revert with `BatchTooLarge`.
+- `test_claimBatch_duplicateIds_reverts`: `[id, id]` reverts with `LockNotOpen`, so a lock can't be paid twice in one batch.
+- `test_receive_plainEth_reverts`: plain ETH is rejected.
+
+**Fuzz tests (256 runs each).**
+- `testFuzz_claimLock_anyAmount_accountingHolds`: for any amount from 1 wei to 1M ETH, payout + fee = amount, the fee matches `FEE_BPS`, and afterwards the contract holds exactly `accruedFees`. This also covers the rounding edge case.
+- `testFuzz_claimBatch_anyCount_accountingHolds`: for any batch size from 1 to 32, one transfer pays the correct sum.
+- `testFuzz_claimLock_anyNonBeneficiary_reverts`: no address except the beneficiary can claim.
+- `testFuzz_createLock_tooEarly_reverts`: every unlock time below `now + MIN_DELAY` is rejected.
+
+---
+
+## Problems & Solutions
+
+**1. Every new lock overwrote the previous one.** I wrote `nextLockId = id++`. Post-increment returns
+the *old* value, so `nextLockId` stayed at 1 forever and every lock got ID 1. The first depositor's
+ETH would have been lost. Fix: `nextLockId = lockId + 1`.
+
+**2. I compared a point in time with a duration.** My first check was `unlockTime <= MIN_DELAY`,
+which compares a timestamp (~1.7 billion) with 86,400 seconds, so it never triggered. The correct
+check is `unlockTime < block.timestamp + MIN_DELAY`. I also fixed an off-by-one: "at least" means
+exactly `now + MIN_DELAY` must be allowed (`<`, not `<=`). Renaming the variable to `earliestAllowed`
+made the difference between time point and duration impossible to miss.
+
+**3. My maturity check was the wrong way round.** `if (block.timestamp > lock.unlockTime) revert`
+would have allowed claims before unlock and blocked them forever after. Fix: revert when
+`block.timestamp < unlockTime`.
+
+**4. A `memory` copy would have allowed infinite claims.** Setting the status on a `Lock memory`
+changes nothing in the mapping, so the same lock could be claimed again and again. The internal
+helpers `_getOpenLock` and `_getClaimableLock` return a `Lock storage` pointer.
+
+**5. Foundry: `vm.prank` and `vm.expectRevert` apply to the next external call, any call.**
+`createLock(beneficiary, uint64(block.timestamp + timeLock.MIN_DELAY()))` makes `MIN_DELAY()` the
+next call, so it consumed the cheatcode and my pause test failed with "next call did not revert as
+expected". Fix: compute the unlock time in a variable before `vm.prank` / `vm.expectRevert`.
+
+**6. Which error does a reentrancy test expect?** I expected the guard's error, but the test receives
+`TransferFailed`. The re-entry reverts with `ReentrancyGuardReentrantCall` inside the attacker's
+`receive()`, the low-level call swallows that revert and returns `success = false`, and my own check
+turns it into `TransferFailed`. The `-vvvv` trace shows the whole chain:
 
 ```
 ReentrantAttacker::attackClaim(1)
  └─ TimeLockWallet::claimLock(1)
-     ├─ emit FundsClaimed(...)
+     ├─ emit FundsClaimed(...)                     ← effects already done (CEI)
      ├─ ReentrantAttacker::receive{value: 0.995 ETH}
      │   └─ TimeLockWallet::claimLock(1)
      │       └─ ← [Revert] ReentrancyGuardReentrantCall()
      └─ ← [Revert] TransferFailed()
 ```
 
-**Guards.**
-- `test_pause_blocksAllValuePaths`: one paused state blocks create, claim, batch claim, reclaim and fee withdrawal.
-- `test_claimBatch_overCap_reverts`: 33 IDs revert with `BatchTooLarge`.
-- `test_claimBatch_duplicateIds_reverts`: `[id, id]` reverts with `LockNotOpen`, so a lock cannot be paid twice in one
-  batch.
-- `test_receive_plainEth_reverts`: plain ETH is rejected.
+---
 
-**Fuzz tests (256 runs each).**
-- `testFuzz_claimLock_anyAmount_accountingHolds`: for any amount from 1 wei to 1M ETH, payout + fee = amount, the fee
-  matches `FEE_BPS`, and afterwards the contract holds exactly `accruedFees`. This also covers the rounding edge case.
-- `testFuzz_claimBatch_anyCount_accountingHolds`: for any batch size from 1 to 32, one transfer pays the correct sum.
-- `testFuzz_claimLock_anyNonBeneficiary_reverts`: no address except the beneficiary can claim.
-- `testFuzz_createLock_tooEarly_reverts`: every unlock time below `now + MIN_DELAY` is rejected.
+## What I Learned
+
+- **CEI is a habit, not a rule you check at the end.** Writing every function in the same three blocks made the reentrancy tests pass on the first run.
+- **`storage` vs `memory` is a security question**, not just a gas question.
+- **Reuse checks with internal functions, not modifiers.** The batch claim runs the same checks for every ID inside a loop, and a modifier only runs once at function entry. So the checks live in a helper chain: `_claim` / `claimBatch` → `_getClaimableLock` (beneficiary, matured) → `_getOpenLock` (exists, open). Every check exists exactly once.
+- **Solidity traps that don't exist in JavaScript:** `msg.value < 0` is always false (`uint`), structs are built with `Lock({...})` not `new`, re-declaring a named return variable shadows it and returns an empty struct, a variable declared inside a `for` loop is reset each iteration, and an `external` function can't be called internally.
