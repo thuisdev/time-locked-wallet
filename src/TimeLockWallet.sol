@@ -283,6 +283,8 @@ contract TimeLockWallet is Ownable2Step, Pausable, ReentrancyGuard {
     /// @dev Emits FundsReclaimed. No protocol fee on reclaims. Reverts if paused, lock does not exist or is not open,
     ///      caller is not the depositor, or unlock time + GRACE_PERIOD has not been reached. After the grace period
     ///      both the beneficiary (claim) and the depositor (reclaim) may act; whoever comes first wins.
+    ///      The grace period keeps running while the contract is paused: after a long pause a lock can become
+    ///      reclaimable before the beneficiary could claim, and both race at unpause(). Accepted trade-off.
     /// @param lockId ID of the lock to reclaim.
     function reclaimLock(uint256 lockId) external nonReentrant whenNotPaused {
         // Checks
@@ -312,57 +314,21 @@ contract TimeLockWallet is Ownable2Step, Pausable, ReentrancyGuard {
     }
 
     /// @notice Claims up to MAX_BATCH matured locks at once and sends the combined payout to the caller.
-    /// @dev Emits FundsClaimed per lock. Constant work per ID, no storage scans. Reverts if paused, the list is empty
-    ///      or longer than MAX_BATCH, or any ID is invalid or ineligible. Duplicate IDs revert with LockNotOpen because
-    ///      each lock is marked Claimed inside the loop before the next ID is checked.
+    /// @dev Emits FundsClaimed per lock. See _claimBatch for checks and reverts.
     /// @param lockIds IDs of the locks to claim.
     function claimBatch(uint256[] calldata lockIds) external nonReentrant whenNotPaused {
-        // Checks
-        uint256 count = lockIds.length;
+        _claimBatch(lockIds, msg.sender);
+    }
 
-        if (count == 0) {
-            revert EmptyBatch();
+    /// @notice Claims up to MAX_BATCH matured locks at once and sends the combined payout to `recipient`.
+    /// @dev Emits FundsClaimed per lock. Same reverts as claimBatch, plus ZeroAddress if recipient is the zero address.
+    /// @param lockIds   IDs of the locks to claim.
+    /// @param recipient Address that receives the total payout.
+    function claimBatchTo(uint256[] calldata lockIds, address recipient) external nonReentrant whenNotPaused {
+        if (recipient == address(0)) {
+            revert ZeroAddress();
         }
-
-        if (count > MAX_BATCH) {
-            revert BatchTooLarge(count, MAX_BATCH);
-        }
-
-        uint256 totalPayout = 0;
-        uint256 totalFees = 0;
-
-        for (uint256 i = 0; i < count;) {
-            uint256 lockId = lockIds[i];
-
-            // Checks per ID: exists, open, caller is beneficiary, matured
-            Lock storage lock = _getClaimableLock(lockId);
-
-            uint256 amount = lock.amount;
-            uint256 fee = _calculateFee(amount);
-            uint256 payout = amount - fee;
-
-            // Effects per ID
-            lock.status = LockStatus.Claimed;
-            totalFees += fee;
-            totalPayout += payout;
-
-            emit FundsClaimed(lockId, msg.sender, msg.sender, lock.depositor, payout, fee);
-
-            // Safe: i is bounded by MAX_BATCH, overflow is impossible
-            unchecked {
-                ++i;
-            }
-        }
-
-        // Effects
-        // Accrue fees internally, never forwarded inline
-        accruedFees += totalFees;
-
-        // Interactions
-        (bool success,) = msg.sender.call{value: totalPayout}("");
-        if (!success) {
-            revert TransferFailed();
-        }
+        _claimBatch(lockIds, recipient);
     }
 
     /// @notice Withdraws `amount` of accrued protocol fees to `to`.
@@ -432,6 +398,36 @@ contract TimeLockWallet is Ownable2Step, Pausable, ReentrancyGuard {
         lockIds = _beneficiaryLockIds[beneficiary];
     }
 
+    /// @notice Returns up to `limit` lock IDs of `beneficiary`, starting at index `offset`, plus the total count.
+    /// @dev The full list only grows (anyone can create 1-wei locks for any beneficiary), so getBeneficiaryLockIds can
+    ///      exceed an RPC gas cap. This view copies at most `limit` IDs. An offset past the end returns an empty page.
+    /// @param beneficiary Address to look up.
+    /// @param offset      Index of the first ID to return.
+    /// @param limit       Maximum number of IDs to return.
+    /// @return page       The requested slice of lock IDs.
+    /// @return total      Total number of lock IDs for this beneficiary, so callers know when to stop paging.
+    function getBeneficiaryLockIdsPage(address beneficiary, uint256 offset, uint256 limit)
+        external
+        view
+        returns (uint256[] memory page, uint256 total)
+    {
+        uint256[] storage ids = _beneficiaryLockIds[beneficiary];
+        total = ids.length;
+
+        if (offset >= total) {
+            return (new uint256[](0), total);
+        }
+
+        // Subtract instead of offset + limit, so a huge limit cannot overflow
+        uint256 remaining = total - offset;
+        uint256 size = limit < remaining ? limit : remaining;
+
+        page = new uint256[](size);
+        for (uint256 i = 0; i < size; ++i) {
+            page[i] = ids[offset + i];
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Internal: state-changing
     // -------------------------------------------------------------------------
@@ -459,6 +455,61 @@ contract TimeLockWallet is Ownable2Step, Pausable, ReentrancyGuard {
 
         // Interactions
         (bool success,) = recipient.call{value: payout}("");
+        if (!success) {
+            revert TransferFailed();
+        }
+    }
+
+    /// @notice Shared batch claim logic for claimBatch and claimBatchTo.
+    /// @dev Constant work per ID, no storage scans. Reverts if the list is empty or longer than MAX_BATCH, or any ID is
+    ///      invalid or ineligible. Duplicate IDs revert with LockNotOpen because each lock is marked Claimed inside the
+    ///      loop before the next ID is checked. State for all IDs is updated before the single transfer.
+    /// @param lockIds   IDs of the locks to claim.
+    /// @param recipient Address that receives the total payout.
+    function _claimBatch(uint256[] calldata lockIds, address recipient) internal {
+        // Checks
+        uint256 count = lockIds.length;
+
+        if (count == 0) {
+            revert EmptyBatch();
+        }
+
+        if (count > MAX_BATCH) {
+            revert BatchTooLarge(count, MAX_BATCH);
+        }
+
+        uint256 totalPayout = 0;
+        uint256 totalFees = 0;
+
+        for (uint256 i = 0; i < count;) {
+            uint256 lockId = lockIds[i];
+
+            // Checks per ID: exists, open, caller (msg.sender) is beneficiary, matured
+            Lock storage lock = _getClaimableLock(lockId);
+
+            uint256 amount = lock.amount;
+            uint256 fee = _calculateFee(amount);
+            uint256 payout = amount - fee;
+
+            // Effects per ID
+            lock.status = LockStatus.Claimed;
+            totalFees += fee;
+            totalPayout += payout;
+
+            emit FundsClaimed(lockId, recipient, msg.sender, lock.depositor, payout, fee);
+
+            // Safe: i is bounded by MAX_BATCH, overflow is impossible
+            unchecked {
+                ++i;
+            }
+        }
+
+        // Effects
+        // Accrue fees internally, never forwarded inline
+        accruedFees += totalFees;
+
+        // Interactions
+        (bool success,) = recipient.call{value: totalPayout}("");
         if (!success) {
             revert TransferFailed();
         }
